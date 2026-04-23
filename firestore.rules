@@ -1,0 +1,165 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 0. Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Allow test connection
+    match /test/connection {
+      allow read: if true;
+    }
+
+    // Phase 3: Primitives
+    function isSignedIn() { return request.auth != null; }
+    function isVerified() { return isSignedIn() && request.auth.token.email_verified == true; }
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isOwner(userId) { return isSignedIn() && request.auth.uid == userId; }
+    function isValidId(id) { return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$'); }
+
+    // Phase 4: Validation Helpers
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'role', 'createdAt']) &&
+             data.keys().size() >= 4 &&
+             data.uid == request.auth.uid &&
+             data.email is string && data.email.size() <= 100 &&
+             data.role in ['freelancer', 'client'] &&
+             data.createdAt == request.time;
+    }
+
+    function isValidJob(data) {
+      return data.keys().hasAll(['clientId', 'title', 'description', 'status', 'createdAt']) &&
+             data.clientId == request.auth.uid &&
+             data.status == 'open' &&
+             data.title is string && data.title.size() <= 200 &&
+             data.description is string && data.description.size() <= 2000 &&
+             data.createdAt == request.time;
+    }
+
+    function isValidBid(data, jobId) {
+      return data.keys().hasAll(['jobId', 'freelancerId', 'amount', 'days', 'createdAt']) &&
+             data.jobId == jobId &&
+             data.freelancerId == request.auth.uid &&
+             data.amount is number && data.amount > 0 &&
+             data.days is number && data.days > 0 &&
+             data.createdAt == request.time &&
+             // Verify user is a freelancer
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'freelancer' &&
+             // Verify job exists and is open
+             get(/databases/$(database)/documents/jobs/$(jobId)).data.status == 'open';
+    }
+
+    function isValidMessage(data, chatId) {
+       return data.keys().hasAll(['chatId', 'senderId', 'text', 'timestamp']) &&
+              data.chatId == chatId &&
+              data.senderId == request.auth.uid &&
+              data.text is string && data.text.size() <= 1000 &&
+              data.timestamp == request.time &&
+              // Verify user is in the chat
+              request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants;
+    }
+
+    function isValidContest(data) {
+      return data.keys().hasAll(['clientId', 'title', 'description', 'prize', 'status', 'createdAt']) &&
+             data.clientId == request.auth.uid &&
+             data.status == 'open' &&
+             data.title is string && data.title.size() <= 200 &&
+             data.description is string && data.description.size() <= 3000 &&
+             data.prize is number && data.prize > 0 &&
+             data.createdAt == request.time;
+    }
+
+    function isValidEntry(data, contestId) {
+      return data.keys().hasAll(['contestId', 'freelancerId', 'title', 'createdAt']) &&
+             data.contestId == contestId &&
+             data.freelancerId == request.auth.uid &&
+             data.title is string && data.title.size() <= 200 &&
+             data.createdAt == request.time &&
+             get(/databases/$(database)/documents/contests/$(contestId)).data.status == 'open' &&
+             get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'freelancer';
+    }
+
+    // 1. Users Collection
+    match /users/{userId} {
+      allow get: if isSignedIn();
+      allow list: if isSignedIn();
+      allow create: if isVerified() && isValidUser(incoming());
+      allow update: if isVerified() && isOwner(userId) && (
+        // Allow updating bio, skills, displayName, photoURL, and role
+        incoming().diff(existing()).affectedKeys().hasOnly(['bio', 'skills', 'displayName', 'photoURL', 'role', 'updatedAt']) &&
+        // Immutable fields
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt
+      );
+    }
+
+    // 2. Jobs Collection
+    match /jobs/{jobId} {
+      allow read: if isSignedIn();
+      allow create: if isVerified() && isValidJob(incoming());
+      allow update: if isVerified() && (
+        // Action: Hire Freelancer (Client only)
+        (isOwner(existing().clientId) && 
+         incoming().diff(existing()).affectedKeys().hasOnly(['freelancerId', 'status', 'updatedAt']) &&
+         incoming().status == 'in-progress' &&
+         incoming().updatedAt == request.time) ||
+        // Action: Complete Job (Client only)
+        (isOwner(existing().clientId) && 
+         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+         existing().status == 'in-progress' &&
+         incoming().status == 'completed' &&
+         incoming().updatedAt == request.time) ||
+        // Action: Cancel Job (Client only)
+        (isOwner(existing().clientId) && 
+         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+         incoming().status == 'cancelled' &&
+         incoming().updatedAt == request.time)
+      );
+      allow delete: if false; // Prefer soft-delete/cancelled
+
+      // Subcollection: Bids
+      match /bids/{bidId} {
+        allow read: if isVerified() && (isOwner(resource.data.freelancerId) || isOwner(get(/databases/$(database)/documents/jobs/$(jobId)).data.clientId));
+        allow create: if isVerified() && isValidBid(incoming(), jobId);
+      }
+    }
+
+    // 3. Chats Collection
+    match /chats/{chatId} {
+      allow get, list: if isVerified() && request.auth.uid in resource.data.participants;
+      allow create: if isVerified() && 
+                    incoming().participants.size() == 2 && 
+                    request.auth.uid in incoming().participants;
+      
+      match /messages/{messageId} {
+        allow read: if isVerified() && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.participants;
+        allow create: if isVerified() && isValidMessage(incoming(), chatId);
+      }
+    }
+
+    // 4. Collection Group Rules
+    match /{path=**}/bids/{bidId} {
+      allow read: if isVerified() && isOwner(resource.data.freelancerId);
+    }
+
+    // 5. Contests Collection
+    match /contests/{contestId} {
+      allow read: if isSignedIn();
+      allow create: if isVerified() && isValidContest(incoming());
+      allow update: if isVerified() && (
+        isOwner(existing().clientId) && 
+        incoming().diff(existing()).affectedKeys().hasOnly(['winnerId', 'status', 'updatedAt']) &&
+        incoming().updatedAt == request.time
+      );
+
+      match /entries/{entryId} {
+        allow read: if isSignedIn();
+        allow create: if isVerified() && isValidEntry(incoming(), contestId);
+      }
+    }
+  }
+}
